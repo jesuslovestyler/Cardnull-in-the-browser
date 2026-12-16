@@ -1,0 +1,96 @@
+diff --git a/block/file-posix.c b/block/file-posix.c
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -1794,6 +1794,39 @@
+ 
+ #endif
+ 
++#ifdef __EMSCRIPTEN__
++/*
++ * Cardinal in the Browser (Cardnull OS 2, Milestone 5): setting the
++ * environment variable QEMU_WASM_LINEAR_PREAD forces handle_aiocb_rw()
++ * to always take the linearizing pread path, as if preadv_present were
++ * false from the start. This A/B-tests the hypothesis that
++ * Emscripten's vectored preadv mishandles multi-iovec reads from
++ * MEMFS (see research-disc-diagnosis.md, H-ST2). The variable is read
++ * once; the cached value is written from thread-pool worker threads,
++ * but every writer writes the same value, so the benign race is fine.
++ * From JS, set it before the module's main() runs, e.g.
++ * Module.ENV = { QEMU_WASM_LINEAR_PREAD: "1" }.
++ */
++static bool cardnull_wasm_linear_pread_forced(void)
++{
++    static int forced = -1;
++
++    if (forced < 0) {
++        forced = getenv("QEMU_WASM_LINEAR_PREAD") != NULL;
++        if (forced) {
++            fprintf(stderr, "cardnull-blk: QEMU_WASM_LINEAR_PREAD set, "
++                    "forcing the linear pread path in handle_aiocb_rw\n");
++        }
++    }
++    return forced;
++}
++
++#define CARDNULL_PREADV_PRESENT() \
++    (preadv_present && !cardnull_wasm_linear_pread_forced())
++#else
++#define CARDNULL_PREADV_PRESENT() (preadv_present)
++#endif
++
+ static ssize_t handle_aiocb_rw_vector(RawPosixAIOData *aiocb)
+ {
+     ssize_t len;
+@@ -1883,7 +1916,7 @@
+          * Try preadv/pwritev first and fall back to linearizing the
+          * buffer if it's not supported.
+          */
+-        if (preadv_present) {
++        if (CARDNULL_PREADV_PRESENT()) {
+             nbytes = handle_aiocb_rw_vector(aiocb);
+             if (nbytes == aiocb->aio_nbytes ||
+                 (nbytes < 0 && nbytes != -ENOSYS)) {
+@@ -1941,6 +1974,26 @@
+     qemu_vfree(buf);
+ 
+ out:
++    /*
++     * Cardinal block trace (Milestone 5 diagnosis): for reads, dump
++     * the first bytes actually delivered into the caller's iovecs.
++     * Every read path (vectored, single-iovec linear, bounce-buffer
++     * linear) has populated the iovecs by this point. stderr only.
++     */
++    if (!(aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) &&
++        nbytes > 0 && aiocb->io.niov > 0) {
++        const uint8_t *p = aiocb->io.iov[0].iov_base;
++        size_t n = MIN((size_t)nbytes, 8);
++        size_t i;
++
++        n = MIN(n, aiocb->io.iov[0].iov_len);
++        fprintf(stderr, "cardnull-blk: read off=%" PRIu64 " nbytes=%zd"
++                " first-bytes=", (uint64_t)aiocb->aio_offset, nbytes);
++        for (i = 0; i < n; i++) {
++            fprintf(stderr, "%02x", p[i]);
++        }
++        fprintf(stderr, "\n");
++    }
+     if (nbytes == aiocb->aio_nbytes) {
+         return 0;
+     } else if (nbytes >= 0 && nbytes < aiocb->aio_nbytes) {
+@@ -2661,6 +2714,16 @@
+         qemu_co_mutex_unlock(&wps->colock);
+     }
+ #endif
++    /*
++     * Cardinal block trace (Milestone 5 diagnosis): one line per
++     * raw_co_preadv/raw_co_pwritev call reaching the thread-pool path,
++     * with offset, byte count, iovec count and the return value.
++     * stderr only; unconditional but a single fprintf per request.
++     */
++    fprintf(stderr, "cardnull-blk: prw %s off=%" PRIu64 " bytes=%" PRIu64
++            " niov=%d ret=%d\n",
++            (type & QEMU_AIO_WRITE) ? "write" : "read",
++            offset, bytes, qiov->niov, ret);
+     return ret;
+ }
+ 

@@ -1,0 +1,281 @@
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -36,6 +36,10 @@
+ #include "ui/pixel_ops.h"
+ #include "ui/console.h"
+ #include "qemu/timer.h"
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#include "ui/input.h"
++#endif
+ #include "hw/xen/xen.h"
+ #include "migration/vmstate.h"
+ #include "trace.h"
+@@ -1783,6 +1787,256 @@
+ #define GMODE_GRAPH    1
+ #define GMODE_BLANK 2
+ 
++#ifdef __EMSCRIPTEN__
++/*
++ * Cardinal in the Browser (Cardnull OS 2, Milestone 5 Part B):
++ * frame-grab + input exports for the standard VGA device, following
++ * the rv100-web pattern: JS never calls into QEMU state directly.
++ * The page sets flags / queues events through the cardnull_* exports
++ * below; a QEMUTimer running in QEMU's main-loop context polls the
++ * flags, copies the console surface into a C-owned RGBA8888 buffer,
++ * and drains the input queue into QEMU's input layer.
++ *
++ * Build/link notes:
++ *  - EMSCRIPTEN_KEEPALIVE keeps the exports in the linked wasm even
++ *    though nothing in C references them; no extra --export flags or
++ *    changes to configs/meson/emscripten.txt are needed. The symbols
++ *    surface in the generated JS as Module._cardnull_*.
++ *  - Everything lives in vga.c (no new file), so no meson/Kconfig
++ *    wiring is needed: vga.c is already built for the std-VGA device
++ *    in x86_64-softmmu, and it already includes ui/console.h (which
++ *    brings in ui/surface.h and pixman) and qemu/timer.h.
++ *  - Threading: with -sPROXY_TO_PTHREAD the exports run on the
++ *    browser main thread while the timer runs on QEMU's main-loop
++ *    thread. The shared state below is deliberately limited to plain
++ *    ints and a single-producer/single-consumer ring, mirroring
++ *    rv100-web; the frame buffer is written only by the timer and
++ *    must be read by JS only after cardnull_frame_ready() returns 1.
++ */
++
++static QEMUTimer *cardnull_poll_timer;
++static volatile int cardnull_frame_wanted;
++static volatile int cardnull_frame_is_ready;
++static uint8_t *cardnull_frame_buf;
++static int cardnull_frame_w;
++static int cardnull_frame_h;
++
++#define CARDNULL_POLL_MS 8
++
++/* Input queue: fixed ring of kind/a/b events. */
++#define CARDNULL_EV_KEY 1
++#define CARDNULL_EV_REL 2
++#define CARDNULL_EV_BTN 3
++#define CARDNULL_QUEUE_LEN 256
++
++typedef struct CardnullInputEvent {
++    int kind;
++    int a;
++    int b;
++} CardnullInputEvent;
++
++static CardnullInputEvent cardnull_queue[CARDNULL_QUEUE_LEN];
++static volatile int cardnull_q_head; /* written by the exports (JS thread) */
++static volatile int cardnull_q_tail; /* written by the timer (QEMU thread) */
++
++static void cardnull_queue_push(int kind, int a, int b)
++{
++    int next = (cardnull_q_head + 1) % CARDNULL_QUEUE_LEN;
++
++    if (next == cardnull_q_tail) {
++        return; /* full: drop; JS is outpacing the 125 Hz drain */
++    }
++    cardnull_queue[cardnull_q_head].kind = kind;
++    cardnull_queue[cardnull_q_head].a = a;
++    cardnull_queue[cardnull_q_head].b = b;
++    cardnull_q_head = next;
++}
++
++static void cardnull_grab_frame(VGACommonState *s)
++{
++    DisplaySurface *surface;
++    pixman_image_t *dst;
++    int w, h, i, n;
++
++    if (!s->con || !qemu_console_is_visible(s->con)) {
++        return;
++    }
++    surface = qemu_console_surface(s->con);
++    if (!surface || surface_bits_per_pixel(surface) == 0) {
++        return;
++    }
++    w = surface_width(surface);
++    h = surface_height(surface);
++    if (w <= 0 || h <= 0) {
++        return;
++    }
++
++    cardnull_frame_buf = g_realloc(cardnull_frame_buf, (size_t)w * h * 4);
++    /* PIXMAN_a8b8g8r8 in little-endian memory is R,G,B,A byte order. */
++    dst = pixman_image_create_bits(PIXMAN_a8b8g8r8, w, h,
++                                   (uint32_t *)cardnull_frame_buf, w * 4);
++    if (!dst) {
++        return;
++    }
++    pixman_image_composite32(PIXMAN_OP_SRC, surface->image, NULL, dst,
++                             0, 0, 0, 0, 0, 0, w, h);
++    pixman_image_unref(dst);
++
++    /*
++     * The VGA scanout is opaque; force alpha so the buffer is valid
++     * RGBA8888 regardless of the surface's pixman format (x8 formats
++     * carry no meaningful alpha).
++     */
++    n = w * h;
++    for (i = 0; i < n; i++) {
++        cardnull_frame_buf[i * 4 + 3] = 0xff;
++    }
++
++    cardnull_frame_w = w;
++    cardnull_frame_h = h;
++    cardnull_frame_is_ready = 1;
++}
++
++static void cardnull_drain_input(VGACommonState *s)
++{
++    bool any = false;
++
++    while (cardnull_q_tail != cardnull_q_head) {
++        CardnullInputEvent ev = cardnull_queue[cardnull_q_tail];
++
++        cardnull_q_tail = (cardnull_q_tail + 1) % CARDNULL_QUEUE_LEN;
++        if (!s->con) {
++            continue;
++        }
++        switch (ev.kind) {
++        case CARDNULL_EV_KEY:
++            qemu_input_event_send_key_qcode(s->con, (QKeyCode)ev.a,
++                                            ev.b != 0);
++            break;
++        case CARDNULL_EV_REL:
++            qemu_input_queue_rel(s->con, INPUT_AXIS_X, ev.a);
++            qemu_input_queue_rel(s->con, INPUT_AXIS_Y, ev.b);
++            break;
++        case CARDNULL_EV_BTN:
++            qemu_input_queue_btn(s->con, (InputButton)ev.a, ev.b != 0);
++            break;
++        default:
++            break;
++        }
++        any = true;
++    }
++    if (any) {
++        qemu_input_event_sync();
++    }
++}
++
++static void cardnull_poll_cb(void *opaque)
++{
++    VGACommonState *s = opaque;
++
++    if (cardnull_frame_wanted) {
++        cardnull_frame_wanted = 0;
++        cardnull_grab_frame(s);
++    }
++    cardnull_drain_input(s);
++    timer_mod(cardnull_poll_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + CARDNULL_POLL_MS);
++}
++
++static void cardnull_web_init(VGACommonState *s)
++{
++    if (cardnull_poll_timer) {
++        return; /* first VGA device wins; there is one std-VGA here */
++    }
++    cardnull_poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
++                                       cardnull_poll_cb, s);
++    timer_mod(cardnull_poll_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + CARDNULL_POLL_MS);
++}
++
++/* --- Exports called from the page (JS: Module._cardnull_*) --- */
++
++EMSCRIPTEN_KEEPALIVE
++void cardnull_frame_request(void)
++{
++    cardnull_frame_is_ready = 0;
++    cardnull_frame_wanted = 1;
++}
++
++EMSCRIPTEN_KEEPALIVE
++int cardnull_frame_ready(void)
++{
++    return cardnull_frame_is_ready;
++}
++
++EMSCRIPTEN_KEEPALIVE
++int cardnull_frame_width(void)
++{
++    return cardnull_frame_w;
++}
++
++EMSCRIPTEN_KEEPALIVE
++int cardnull_frame_height(void)
++{
++    return cardnull_frame_h;
++}
++
++/*
++ * Offset of the C-owned RGBA8888 frame buffer in wasm memory
++ * (w * h * 4 bytes, row stride w * 4). The build uses
++ * --enable-wasm64-32bit-address-limit, so the address fits in the
++ * returned uint32_t. The buffer stays valid until the next
++ * successful grab; JS must copy the pixels out (e.g. into an
++ * ImageData) before requesting another frame, or use
++ * cardnull_frame_copy_out() instead of reading HEAPU8 directly.
++ */
++EMSCRIPTEN_KEEPALIVE
++uint32_t cardnull_frame_buffer_ptr(void)
++{
++    return (uint32_t)(uintptr_t)cardnull_frame_buf;
++}
++
++EMSCRIPTEN_KEEPALIVE
++void cardnull_frame_copy_out(uint8_t *dst)
++{
++    if (dst && cardnull_frame_buf && cardnull_frame_w > 0) {
++        memcpy(dst, cardnull_frame_buf,
++               (size_t)cardnull_frame_w * cardnull_frame_h * 4);
++    }
++}
++
++/* qcode: a QKeyCode value (see qapi/ui.json); down: 1 press, 0 release. */
++EMSCRIPTEN_KEEPALIVE
++void cardnull_key(int qcode, int down)
++{
++    if (qcode >= 0 && qcode < Q_KEY_CODE__MAX) {
++        cardnull_queue_push(CARDNULL_EV_KEY, qcode, down);
++    }
++}
++
++/* Relative PS/2 mouse motion in guest pixels. */
++EMSCRIPTEN_KEEPALIVE
++void cardnull_mouse_rel(int dx, int dy)
++{
++    if (dx || dy) {
++        cardnull_queue_push(CARDNULL_EV_REL, dx, dy);
++    }
++}
++
++/*
++ * button: an InputButton value (0 = left, 1 = middle, 2 = right,
++ * 3 = wheel-up, 4 = wheel-down, 5 = wheel-left, 6 = wheel-right);
++ * down: 1 = pressed, 0 = released.
++ */
++EMSCRIPTEN_KEEPALIVE
++void cardnull_mouse_button(int button, int down)
++{
++    if (button >= 0 && button < INPUT_BUTTON__MAX) {
++        cardnull_queue_push(CARDNULL_EV_BTN, button, down);
++    }
++}
++#endif /* __EMSCRIPTEN__ */
++
+ static void vga_update_display(void *opaque)
+ {
+     VGACommonState *s = opaque;
+@@ -2270,6 +2524,9 @@
+ 
+     vga_dirty_log_start(s);
+ 
++#ifdef __EMSCRIPTEN__
++    cardnull_web_init(s);
++#endif
+     return true;
+ }
+ 
