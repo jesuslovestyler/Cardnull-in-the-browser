@@ -1,0 +1,91 @@
+name: Build Cardinal in the Browser (emulator)
+
+# Road two: build the real QEMU emulator to WebAssembly from
+# ktock/qemu-wasm @ wasm64-tcg-b (QEMU 10.2.50), assemble the site
+# (page + emulator + ROM pack), upload it as an artifact, and attach
+# it to a build-N release so it can be downloaded and verified.
+# Publishing (GitHub Pages) is a separate step that happens only
+# after a build is verified to boot Cardinal locally.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'page/**'
+      - 'scripts/**'
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Check out this repo (page, scripts, patches)
+        uses: actions/checkout@v4
+        with:
+          path: site-src
+
+      - name: Check out ktock/qemu-wasm @ wasm64-tcg-b (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ktock/qemu-wasm
+          ref: 8f1406ba3307a10c58be24a8ff00ab6a5d3b6169
+          path: qemu
+          # no submodules: pc-bios blobs are committed in-tree;
+          # firmware sources are not needed
+
+      - name: Cache the base toolchain image
+        id: baseimg
+        uses: actions/cache@v4
+        with:
+          path: docker-base.tar
+          key: qemu-wasm64-base-${{ hashFiles('qemu/tests/docker/dockerfiles/emsdk-wasm-cross.docker') }}-v1
+
+      - name: Build the emulator
+        working-directory: site-src
+        env:
+          QEMU_DIR: ${{ github.workspace }}/qemu
+          PATCH_DIR: ${{ github.workspace }}/site-src/patches
+          BUILD_DIR: ${{ github.workspace }}/build
+          OUT_DIR: ${{ github.workspace }}/out
+          BASE_TAR: ${{ github.workspace }}/docker-base.tar
+        run: bash scripts/build-qemu.sh
+
+      - name: Assemble the site
+        run: |
+          mkdir -p site
+          cp -r site-src/page/. site/
+          cp out/out.js out/qemu-system-x86_64.wasm out/qemu-system-x86_64.data out/load.js site/
+          mkdir -p /tmp/og && cp site-src/page/make-og-image.py /tmp/og/
+          python3 -m pip install --quiet pillow
+          python3 /tmp/og/make-og-image.py
+          cp /tmp/og/og-image.png site/og-image.png
+          rm -f site/make-og-image.py
+          ls -la site/
+
+      - name: Upload the site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cardinal-in-the-browser-site
+          path: site/
+          retention-days: 14
+
+      - name: Attach the site to a build release (verification download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf cardinal-site.tar.gz -C site .
+          gh release create "build-${{ github.run_number }}" cardinal-site.tar.gz \
+            --repo "${{ github.repository }}" \
+            --title "Emulator build ${{ github.run_number }}" \
+            --notes "Unverified build output. Publishing happens only after this build is verified to boot Cardinal locally."
