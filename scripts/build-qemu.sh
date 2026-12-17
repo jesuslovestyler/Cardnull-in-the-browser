@@ -55,8 +55,16 @@ else
 fi
 
 # --- 2. Configure + build QEMU ----------------------------------------
+# NOTE: /qemu is mounted read-WRITE on purpose. Meson materialises
+# wrap subprojects inside the source tree during configure (dtc for
+# libfdt, keycodemapdb for the UI keymaps — both wrap-git, both
+# required), and a read-only mount fails configure with
+# "fatal: cannot mkdir dtc: Read-only file system" (runs #2–#4).
+# Upstream's own CI builds in a writable checkout; the checkout here
+# is ephemeral, and our patches are already applied on the host
+# before this step, so nothing needs the tree frozen.
 docker run --rm \
-  -v "$QEMU_DIR":/qemu:ro \
+  -v "$QEMU_DIR":/qemu \
   -v "$BUILD_DIR":/build \
   -w /build \
   "$BASE_IMAGE" \
