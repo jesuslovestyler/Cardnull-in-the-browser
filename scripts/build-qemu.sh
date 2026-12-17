@@ -52,8 +52,8 @@ fi
 # threw on every frame. Fix the list itself, here on the host
 # checkout (the same treatment as the zlib URL fix in step 1):
 # append HEAPU8 to EXPORTED_RUNTIME_METHODS and add
-# EXPORTED_FUNCTIONS=_malloc,_free, in both the C and C++ link
-# args. (Passing a second -sEXPORTED_RUNTIME_METHODS via
+# EXPORTED_FUNCTIONS=_malloc,_free,_main, in both the C and C++
+# link args. (Passing a second -sEXPORTED_RUNTIME_METHODS via
 # configure's --extra-ldflags instead would collide with this
 # list: configure's generated config-meson.cross is ordered
 # before this file, and emcc resolves a repeated -s list setting
@@ -61,6 +61,21 @@ fi
 # The greps make the build FAIL LOUDLY if upstream ever changes
 # the anchor line, rather than silently shipping a module with no
 # memory view again.
+#
+# _main MUST ride along in EXPORTED_FUNCTIONS (build 8's lesson):
+# setting EXPORTED_FUNCTIONS at all REPLACES Emscripten's default
+# export list, whose only entry is _main. Build 8 set the list to
+# _malloc,_free without it, so the link dropped the
+# __main_argc_argv wasm export through which the generated glue
+# forwards Module.arguments (Emscripten's own tools/emscripten.py
+# warns about exactly this: "`main` is defined in the input files,
+# but `_main` is not in `EXPORTED_FUNCTIONS`"), and the generated
+# callMain degenerated to argc=0 — QEMU started with NO command
+# line at all: no -L /pack (SeaBIOS not found), no -drive (zero
+# block reads). The EXPORTED_FUNCTIONS spelling for the entry
+# export is _main; Emscripten maps it to __main_argc_argv
+# internally. Step 4b below guards the generated glue so this
+# cannot slip through silently again.
 CROSS_FILE="$QEMU_DIR/configs/meson/emscripten.txt"
 EXPORT_ANCHOR="-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS'"
 if ! grep -qF -- "$EXPORT_ANCHOR" "$CROSS_FILE"; then
@@ -69,11 +84,11 @@ if ! grep -qF -- "$EXPORT_ANCHOR" "$CROSS_FILE"; then
   echo "whose memory surface cannot be verified." >&2
   exit 1
 fi
-sed -i "s/-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS'/-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS,HEAPU8','-sEXPORTED_FUNCTIONS=_malloc,_free'/" "$CROSS_FILE"
+sed -i "s/-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS'/-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS,HEAPU8','-sEXPORTED_FUNCTIONS=_malloc,_free,_main'/" "$CROSS_FILE"
 grep -qF "TTY,FS,HEAPU8" "$CROSS_FILE" \
-  && grep -qF -- "-sEXPORTED_FUNCTIONS=_malloc,_free" "$CROSS_FILE" \
+  && grep -qF -- "-sEXPORTED_FUNCTIONS=_malloc,_free,_main" "$CROSS_FILE" \
   || { echo "ERROR: memory-surface export edit did not land in $CROSS_FILE" >&2; exit 1; }
-echo "Memory surface exported (HEAPU8 + _malloc/_free):"
+echo "Memory surface exported (HEAPU8 + _malloc/_free + _main):"
 grep "EXPORTED" "$CROSS_FILE"
 
 # --- 1. Base toolchain image (cached as a tar by the workflow) -------
@@ -133,3 +148,34 @@ cp "$BUILD_DIR/qemu-system-x86_64.wasm" "$OUT_DIR/"
 cp "$BUILD_DIR/qemu-system-x86_64.data" "$OUT_DIR/"
 cp "$BUILD_DIR/load.js"                 "$OUT_DIR/"
 ls -la "$OUT_DIR"
+
+# --- 4b. Guard: the glue must forward the command line to main --------
+# Build 8 shipped a module whose surface probe PASSED (HEAPU8,
+# _malloc, _free all present) while its generated callMain had
+# degenerated to `function callMain(){ … var argc=0;var argv=0; … }`
+# — QEMU ran with no arguments at all (no -L, no -drive; see step
+# 0b's comment). A module-surface probe cannot see that; the
+# glue's shape can. Require the argument-forwarding shape build
+# 7's working glue has, and refuse the degenerate one:
+#   * the entry export is wired in:  wasmExports["__main_argc_argv"]
+#   * callMain builds argc/argv from its argument list:
+#         args.unshift(thisProgram)   and   var argc=args.length
+#   * the argc=0 stub shape is absent:  var argc=0;var argv=0
+# (Grepping for Module["arguments"] would NOT discriminate:
+# build 8's glue still assigns arguments_=Module["arguments"];
+# its run()/callMain() simply never consume it.)
+GLUE="$OUT_DIR/out.js"
+glue_fail=0
+grep -qF 'wasmExports["__main_argc_argv"]' "$GLUE" \
+  || { echo "ERROR: $GLUE does not wire the __main_argc_argv entry export; the command line would never reach main." >&2; glue_fail=1; }
+grep -qF 'args.unshift(thisProgram)' "$GLUE" \
+  || { echo "ERROR: $GLUE callMain does not build argv from its arguments." >&2; glue_fail=1; }
+grep -qF 'var argc=args.length' "$GLUE" \
+  || { echo "ERROR: $GLUE callMain does not take argc from the argument list." >&2; glue_fail=1; }
+if grep -qF 'var argc=0;var argv=0' "$GLUE"; then
+  echo "ERROR: $GLUE callMain is the degenerate argc=0 stub; QEMU would start with no command line." >&2
+  glue_fail=1
+fi
+[ "$glue_fail" -eq 0 ] \
+  || { echo "Refusing to ship a module whose glue drops QEMU's command line (build 8's regression)." >&2; exit 1; }
+echo "Glue guard passed: callMain forwards Module.arguments to main."
