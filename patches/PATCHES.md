@@ -105,6 +105,31 @@ The exports (called from the browser main thread) only touch plain
 the same cross-thread discipline rv100-web uses under
 `-sPROXY_TO_PTHREAD`.
 
+**Revision (run #6): the patch also registers a display listener.**
+Build-5 verification found the grab dead in practice: the build
+runs with `-display none`, no display backend ever registers a
+`DisplayChangeListener`, so the console's `dcls` stays 0,
+`qemu_console_is_visible()` (`con->dcls > 0`, ui/console.c) never
+passes, and `graphic_hw_update()` is never driven — the VGA device
+never renders into its surface at all (the guest reached its
+1024×768×32 mode; there was simply nothing to copy). The patch now
+registers a minimal listener of its own, `cardnull_dcl`, whose only
+op is `dpy_refresh = graphic_hw_update(dcl->con)` — the standard
+backend refresh path (cf. ui/egl-headless.c, whose refresh op is
+exactly that call). Registering it makes the display core's own
+`gui_timer` drive refreshes at the listener's `update_interval`
+(8 ms, matching the poll timer), so the surface is genuinely
+rendered and `qemu_console_is_visible()` genuinely passes; the
+grab's visibility check is kept, not dropped. Registration is lazy
+— the first poll tick that sees `s->con` — because
+`vga_common_init()` runs before the realize path assigns `s->con`
+via `graphic_console_init()`. All other listener ops are NULL;
+the registration-time dispatchers in ui/console.c NULL-guard every
+one of them, and a plain VGA console sets no GL/DMABUF flags, so
+`console_compatible_with()` passes. The alternative — dropping
+the visibility gate and forcing an update inside the grab — was
+rejected: it would copy a surface nothing renders into.
+
 ### Why vga.c and not a new file
 
 A new `hw/display/cardnull-web.c` would need meson/Kconfig wiring

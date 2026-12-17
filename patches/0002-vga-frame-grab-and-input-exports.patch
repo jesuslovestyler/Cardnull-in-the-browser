@@ -12,7 +12,7 @@ diff --git a/hw/display/vga.c b/hw/display/vga.c
  #include "hw/xen/xen.h"
  #include "migration/vmstate.h"
  #include "trace.h"
-@@ -1783,6 +1787,256 @@
+@@ -1783,6 +1787,310 @@
  #define GMODE_GRAPH    1
  #define GMODE_BLANK 2
  
@@ -41,6 +41,16 @@ diff --git a/hw/display/vga.c b/hw/display/vga.c
 + *    ints and a single-producer/single-consumer ring, mirroring
 + *    rv100-web; the frame buffer is written only by the timer and
 + *    must be read by JS only after cardnull_frame_ready() returns 1.
++ *  - The patch also registers a minimal DisplayChangeListener
++ *    (cardnull_dcl below) whose only op is dpy_refresh =
++ *    graphic_hw_update -- the standard backend refresh path (cf.
++ *    ui/egl-headless.c). This build has no display backend, so
++ *    without a listener the console's dcls stays 0:
++ *    qemu_console_is_visible() never passes (ui/console.c) and
++ *    graphic_hw_update() is never driven, so the VGA device never
++ *    renders into its surface at all. Registration is lazy -- the
++ *    first poll tick that sees s->con -- because vga_common_init()
++ *    runs before the realize path assigns s->con.
 + */
 +
 +static QEMUTimer *cardnull_poll_timer;
@@ -159,10 +169,13 @@ diff --git a/hw/display/vga.c b/hw/display/vga.c
 +    }
 +}
 +
++static void cardnull_maybe_register_dcl(VGACommonState *s);
++
 +static void cardnull_poll_cb(void *opaque)
 +{
 +    VGACommonState *s = opaque;
 +
++    cardnull_maybe_register_dcl(s);
 +    if (cardnull_frame_wanted) {
 +        cardnull_frame_wanted = 0;
 +        cardnull_grab_frame(s);
@@ -170,6 +183,47 @@ diff --git a/hw/display/vga.c b/hw/display/vga.c
 +    cardnull_drain_input(s);
 +    timer_mod(cardnull_poll_timer,
 +              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + CARDNULL_POLL_MS);
++}
++
++/*
++ * A minimal DisplayChangeListener of our own. This build has no
++ * display backend (no SDL/GTK/VNC under Emscripten), so without a
++ * listener the console's dcls stays 0: qemu_console_is_visible()
++ * never passes AND graphic_hw_update() is never driven, so the VGA
++ * device never renders into its surface at all. Registering this
++ * listener fixes both: its dpy_refresh is the standard backend
++ * refresh path (graphic_hw_update), and the surface copies in
++ * cardnull_grab_frame() then see real guest output. All other ops
++ * are left NULL — the poll timer copies the whole surface, so
++ * per-region update notifications are not needed.
++ */
++static void cardnull_dpy_refresh(DisplayChangeListener *dcl)
++{
++    graphic_hw_update(dcl->con);
++}
++
++static const DisplayChangeListenerOps cardnull_dcl_ops = {
++    .dpy_name = "cardnull-web",
++    .dpy_refresh = cardnull_dpy_refresh,
++};
++
++static DisplayChangeListener cardnull_dcl;
++
++/*
++ * Registration is lazy: cardnull_web_init() runs from
++ * vga_common_init(), which happens BEFORE the realize functions
++ * assign s->con via graphic_console_init(). The poll callback
++ * registers the listener on the first tick that sees a console.
++ */
++static void cardnull_maybe_register_dcl(VGACommonState *s)
++{
++    if (!s->con || cardnull_dcl.ds) {
++        return;
++    }
++    cardnull_dcl.con = s->con;
++    cardnull_dcl.ops = &cardnull_dcl_ops;
++    cardnull_dcl.update_interval = CARDNULL_POLL_MS;
++    register_displaychangelistener(&cardnull_dcl);
 +}
 +
 +static void cardnull_web_init(VGACommonState *s)
@@ -269,7 +323,7 @@ diff --git a/hw/display/vga.c b/hw/display/vga.c
  static void vga_update_display(void *opaque)
  {
      VGACommonState *s = opaque;
-@@ -2270,6 +2524,9 @@
+@@ -2270,6 +2578,9 @@
  
      vga_dirty_log_start(s);
  
