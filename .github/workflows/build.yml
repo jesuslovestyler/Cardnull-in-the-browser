@@ -1,4 +1,4 @@
-name: Build Cardinal in the Browser (emulator)
+name: Build Cardnull in the Browser (emulator)
 
 # Road two: build the real QEMU emulator to WebAssembly from
 # ktock/qemu-wasm @ wasm64-tcg-b (QEMU 10.2.50), assemble the site
