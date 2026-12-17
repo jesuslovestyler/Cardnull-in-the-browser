@@ -91,6 +91,39 @@ grep -qF "TTY,FS,HEAPU8" "$CROSS_FILE" \
 echo "Memory surface exported (HEAPU8 + _malloc/_free + _main):"
 grep "EXPORTED" "$CROSS_FILE"
 
+# --- 0b (continued). Halve the fixed memory reservation --------------
+# The fork's cross file declares -sTOTAL_MEMORY=2GB with NO
+# ALLOW_MEMORY_GROWTH: the module instantiates a fixed 2 GiB shared
+# memory at Start. On a computer that is merely generous; on an
+# iPhone it sits at (Safari) or above (an app-embedded WKWebView)
+# the web-content process's memory allowance, so the phone kills
+# the page mid-boot — consistently in the app window, and in
+# Safari all but one fluke attempt (Tyler's witness, Dec 17; the
+# full evidence is in DIAGNOSIS-LOG.md, "App-webview diagnosis").
+# The page guard cannot catch it: the capability check PASSES on
+# the phone, and no web API exposes a process's memory headroom.
+# Halve the reservation to 1 GiB — still FIXED, deliberately:
+# growing a shared wasm memory mid-run is the fragile path, so do
+# NOT add ALLOW_MEMORY_GROWTH. The page now pairs this with
+# 256 MB of guest RAM and a 128 MB TCG translation-cache cap, for
+# a worst-case touched footprint of roughly 450–550 MB. Same
+# fail-loud anchor discipline as the export edit above: if
+# upstream ever changes the declaration, the build dies here
+# rather than silently shipping the 2 GiB reservation again.
+MEM_ANCHOR="-sTOTAL_MEMORY=2GB"
+if ! grep -qF -- "$MEM_ANCHOR" "$CROSS_FILE"; then
+  echo "ERROR: $CROSS_FILE no longer carries the expected" >&2
+  echo "-sTOTAL_MEMORY=2GB declaration; refusing to guess the" >&2
+  echo "module's memory reservation." >&2
+  exit 1
+fi
+sed -i "s/-sTOTAL_MEMORY=2GB/-sTOTAL_MEMORY=1GB/g" "$CROSS_FILE"
+grep -qF -- "-sTOTAL_MEMORY=1GB" "$CROSS_FILE" \
+  && ! grep -qF -- "-sTOTAL_MEMORY=2GB" "$CROSS_FILE" \
+  || { echo "ERROR: TOTAL_MEMORY halving did not land in $CROSS_FILE" >&2; exit 1; }
+echo "Memory reservation halved to a fixed 1 GiB (no memory growth):"
+grep "TOTAL_MEMORY" "$CROSS_FILE"
+
 # --- 1. Base toolchain image (cached as a tar by the workflow) -------
 # zlib.net keeps only the newest zlib; take the pinned 1.3.1 from
 # zlib's GitHub releases instead (the fix rubyos/cf-blog use).
