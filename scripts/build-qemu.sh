@@ -39,6 +39,43 @@ else
   echo "No patches — vanilla upstream build."
 fi
 
+# --- 0b. Export the memory surface the page is documented to use -----
+# PATCHES.md's frame-read contract reads pixels as
+# Module.HEAPU8.subarray(ptr, ptr + w*h*4), and its copy_out escape
+# hatch takes a destination from Module._malloc. Neither is exported
+# by default: the fork's Meson cross file (configs/meson/
+# emscripten.txt — the one place the wasm link surface is defined;
+# configure adds it as a machine file for host_os=emscripten) lists
+# EXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS and no
+# EXPORTED_FUNCTIONS at all, so build 7's module instance carried
+# FS but no HEAPU8 and no _malloc/_free, and the page's frame loop
+# threw on every frame. Fix the list itself, here on the host
+# checkout (the same treatment as the zlib URL fix in step 1):
+# append HEAPU8 to EXPORTED_RUNTIME_METHODS and add
+# EXPORTED_FUNCTIONS=_malloc,_free, in both the C and C++ link
+# args. (Passing a second -sEXPORTED_RUNTIME_METHODS via
+# configure's --extra-ldflags instead would collide with this
+# list: configure's generated config-meson.cross is ordered
+# before this file, and emcc resolves a repeated -s list setting
+# last-one-wins — upstream's list would silently drop HEAPU8.)
+# The greps make the build FAIL LOUDLY if upstream ever changes
+# the anchor line, rather than silently shipping a module with no
+# memory view again.
+CROSS_FILE="$QEMU_DIR/configs/meson/emscripten.txt"
+EXPORT_ANCHOR="-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS'"
+if ! grep -qF -- "$EXPORT_ANCHOR" "$CROSS_FILE"; then
+  echo "ERROR: $CROSS_FILE no longer carries the expected" >&2
+  echo "EXPORTED_RUNTIME_METHODS line; refusing to build a module" >&2
+  echo "whose memory surface cannot be verified." >&2
+  exit 1
+fi
+sed -i "s/-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS'/-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS,HEAPU8','-sEXPORTED_FUNCTIONS=_malloc,_free'/" "$CROSS_FILE"
+grep -qF "TTY,FS,HEAPU8" "$CROSS_FILE" \
+  && grep -qF -- "-sEXPORTED_FUNCTIONS=_malloc,_free" "$CROSS_FILE" \
+  || { echo "ERROR: memory-surface export edit did not land in $CROSS_FILE" >&2; exit 1; }
+echo "Memory surface exported (HEAPU8 + _malloc/_free):"
+grep "EXPORTED" "$CROSS_FILE"
+
 # --- 1. Base toolchain image (cached as a tar by the workflow) -------
 # zlib.net keeps only the newest zlib; take the pinned 1.3.1 from
 # zlib's GitHub releases instead (the fix rubyos/cf-blog use).
