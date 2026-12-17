@@ -4,15 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cardnull in the Browser — Cardnull OS 2, running in your browser</title>
-<meta name="description" content="The real Cardnull OS 2 (Cardinal), booted in your browser by a WebAssembly build of QEMU. Nothing to install — the computer runs on this page.">
+<meta name="description" content="The real Cardnull OS 2, booted in your browser by a WebAssembly build of QEMU. Nothing to install — the computer runs on this page.">
 <meta property="og:title" content="Cardnull in the Browser">
-<meta property="og:description" content="The real Cardnull OS 2, booted in your browser. Nothing to install — press Start and watch Cardinal rise.">
+<meta property="og:description" content="The real Cardnull OS 2, booted in your browser. Nothing to install — press Start and watch Cardnull rise.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://jesuslovestyler.github.io/Cardnull-in-the-browser/">
 <meta property="og:image" content="https://jesuslovestyler.github.io/Cardnull-in-the-browser/og-image.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Cardnull in the Browser">
-<meta name="twitter:description" content="The real Cardnull OS 2, booted in your browser. Nothing to install — press Start and watch Cardinal rise.">
+<meta name="twitter:description" content="The real Cardnull OS 2, booted in your browser. Nothing to install — press Start and watch Cardnull rise.">
 <meta name="twitter:image" content="https://jesuslovestyler.github.io/Cardnull-in-the-browser/og-image.png">
 <style>
   :root { color-scheme: light dark; }
@@ -24,6 +24,7 @@
   #screen-wrap { margin: 22px 0 8px; }
   #screen { width: 1024px; max-width: 100%; aspect-ratio: 1024 / 768; background: #111; border-radius: 6px; display: block; }
   #status { font-style: italic; min-height: 1.5em; }
+  #details { white-space: pre-line; }
   button { font: inherit; font-size: 17px; padding: 10px 22px; border-radius: 8px; cursor: pointer; }
   .fine { font-size: 14.5px; max-width: 52em; }
 </style>
@@ -33,20 +34,21 @@
   <a class="home-pill" href="https://jesuslovestyler.com/">⌂ Home</a>
 
   <h1>Cardnull in the Browser</h1>
-  <p class="lede">This page runs the real <strong>Cardnull OS 2</strong> — Cardinal
-  itself, the whole operating system — inside your browser. A WebAssembly build of
-  the QEMU emulator boots Cardinal's own disc image right here. Nothing is
+  <p class="lede">This page runs the real <strong>Cardnull OS 2</strong> — the
+  whole operating system — inside your browser. A WebAssembly build of
+  the QEMU emulator boots Cardnull's own disc image right here. Nothing is
   installed and nothing runs on a server: the computer is this page, and it is
   yours while you keep the tab open.</p>
 
   <div id="screen-wrap">
     <canvas id="screen" width="1024" height="768"></canvas>
   </div>
-  <p id="status">Press Start, then give Cardinal a little while to rise — an
+  <p id="status">Press Start, then give Cardnull a little while to rise — an
   emulated computer wakes more slowly than a real one.</p>
-  <p><button id="start" type="button">Start Cardinal</button></p>
+  <p id="details" class="fine" hidden></p>
+  <p><button id="start" type="button" disabled>Preparing…</button></p>
   <p class="fine" id="app-tip" hidden>Opening this page inside an app can
-  run out of room — if Cardinal struggles to start here, open the page in
+  run out of room — if Cardnull struggles to start here, open the page in
   Safari instead, where it has more headroom.</p>
   <script>
     /* Suggestion-grade only: an embedded app webview on iPhone/iPad
@@ -60,10 +62,10 @@
     }
   </script>
 
-  <p class="fine">Cardinal and Cardnull OS 2 are public domain — a gift, free
+  <p class="fine">Cardnull OS 2 is public domain — a gift, free
   forever. The emulator that carries it here is QEMU, compiled to WebAssembly
   (GPLv2; its corresponding source is published with this page's project, as
-  the licence asks). Keyboard and mouse go to Cardinal while you are clicked
+  the licence asks). Keyboard and mouse go to Cardnull while you are clicked
   into the screen. If the screen stays dark for a long while, your browser may
   not allow what the emulator needs (cross-origin isolation); a recent Chrome
   or Edge works best today.</p>
@@ -87,14 +89,111 @@
  * surface into a C-owned RGBA buffer, and the page paints it.
  */
 const statusEl = document.getElementById('status');
+const detailsEl = document.getElementById('details');
 const startBtn = document.getElementById('start');
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
-const setStatus = (t) => { statusEl.textContent = t; };
+
+/* The guard wording, shared by the readiness gate below and the
+ * Start-press backstop in boot(): shown when this browser cannot
+ * offer the shared memory the emulator is built on. */
+const GUARD_TEXT = 'This browser can\u2019t run Cardnull in the Browser yet \u2014 the emulator needs a browser with shared-memory support, and this one doesn\u2019t offer it. Try Chrome or Edge on a computer. If you\u2019re already using Chrome or Edge, reloading the page once may fix it.';
+
+/* ---- failure latch + details line ----
+ * Once a failure headline is set it is final for that boot
+ * attempt: later status writes (a success-path message racing in
+ * behind a failure, boot()'s catch-all overwriting an abort that
+ * fired while the module promise was still pending) must not
+ * erase it. The Mac-abort diagnosis proved that overwrite is how
+ * the ROM-pack failure used to vanish under "Cardinal is
+ * starting\u2026". A fresh Start press clears the latch and the
+ * details line for the new attempt. The details line carries the
+ * failure's reason in small print, ready to be quoted or
+ * screenshotted back to us. */
+let failureText = null;
+function setStatus(t) {
+  if (failureText !== null) return;
+  statusEl.textContent = t;
+}
+function showDetails(reason) {
+  if (reason === undefined || reason === null || reason === '') return;
+  const t = String(reason);
+  if (detailsEl.textContent && detailsEl.textContent.includes(t)) return;
+  const line = 'Details: ' + t;
+  detailsEl.textContent = detailsEl.textContent
+    ? detailsEl.textContent + '\n' + line
+    : line;
+  detailsEl.hidden = false;
+}
+function latchFailure(text, reason) {
+  if (failureText === null) {
+    failureText = text;
+    statusEl.textContent = text;
+  }
+  showDetails(reason);
+}
+function clearFailure() {
+  failureText = null;
+  detailsEl.textContent = '';
+  detailsEl.hidden = true;
+}
+
+/* Errors the page would otherwise swallow go to the same details
+ * line, once a boot is underway or a failure has spoken. */
+function surfaceError(reason) {
+  if (!booted && failureText === null) return;
+  showDetails(reason && reason.message ? reason.message : reason);
+}
+window.addEventListener('error', (ev) => {
+  surfaceError(ev.message || ev.error || 'unknown error');
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  surfaceError(ev.reason);
+});
 
 let mod = null;        // the instantiated emulator module
 let booted = false;    // Start pressed; boot sequence underway
 let sawFrame = false;  // first guest frame painted
+
+/* ---- readiness gate: Start waits until the house is in order ----
+ * The button begins disabled, labelled "Preparing\u2026". It enables
+ * only once the page is cross-origin isolated AND controlled by
+ * the coi service worker AND a one-second settle has passed with
+ * both holding together — the same settled state a manual refresh
+ * produces, so no boot can start inside the unsettled first-load
+ * window (a late coi reload landing mid-boot, a worker not yet
+ * active). If the conditions never arrive within ~15 s — a
+ * browser without shared memory, or the stranded state
+ * coi-serviceworker v0.1.7 can leave behind (its one-shot reload
+ * flag spent, the page neither controlled nor isolated) — the
+ * gate stops waiting and shows the guard wording instead of
+ * "Preparing\u2026" forever, with Start kept disabled. */
+const START_LABEL = 'Start Cardnull';
+let startReady = false;
+let readySince = null;
+const readyT0 = Date.now();
+function houseInOrder() {
+  return window.crossOriginIsolated === true
+    && !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+}
+const readyTimer = setInterval(() => {
+  if (houseInOrder()) {
+    if (readySince === null) readySince = Date.now();
+    if (Date.now() - readySince >= 1000) {
+      clearInterval(readyTimer);
+      startReady = true;
+      startBtn.disabled = false;
+      startBtn.textContent = START_LABEL;
+    }
+    return;
+  }
+  readySince = null;
+  if (Date.now() - readyT0 >= 15000) {
+    clearInterval(readyTimer);
+    startBtn.textContent = START_LABEL;
+    latchFailure(GUARD_TEXT);
+  }
+}, 200);
 
 /* KeyboardEvent.code -> QKeyCode (qapi/ui.json enum order, QEMU 10.2). */
 const QCODE = {
@@ -135,7 +234,7 @@ function frameLoop() {
           ctx.putImageData(new ImageData(px, w, h), 0, 0);
           if (!sawFrame) {
             sawFrame = true;
-            setStatus('Cardinal is running. Click the screen to give it your keyboard and mouse; press Esc to let go.');
+            setStatus('Cardnull is running. Click the screen to give it your keyboard and mouse; press Esc to let go.');
           }
         }
       }
@@ -149,27 +248,34 @@ function frameLoop() {
 
 async function boot() {
   if (booted) return;
+  /* The readiness gate holds Start disabled until the page is
+   * isolated, service-worker controlled and settled; this check
+   * is the backstop that keeps boot() itself unreachable before
+   * then, so the emulator is never fetched or started early. */
+  if (!startReady) return;
   /* Browser guard: the emulator is built on shared memory — it can
    * only run where the page is cross-origin isolated and
    * SharedArrayBuffer exists. On a browser without them (iPhone
    * Safari today) starting QEMU anyway kills the tab outright, so
-   * check first, here at Start-press time: by now the
-   * coi-serviceworker's first-visit reload has settled and a
-   * capable browser shows its true colours. If the check fails,
-   * nothing is fetched and nothing starts — the visitor gets a
-   * kind word in the status line instead of a crashed page, and
-   * Start stays live so a reload can be tried again. */
+   * check again here, at Start-press time, as a backstop behind
+   * the readiness gate: by now the coi-serviceworker's first-visit
+   * reload has settled and a capable browser shows its true
+   * colours. If the check fails, nothing is fetched and nothing
+   * starts — the visitor gets a kind word in the status line
+   * instead of a crashed page, and Start stays live so a reload
+   * can be tried again. */
   const canRun = window.crossOriginIsolated === true
     && typeof SharedArrayBuffer !== 'undefined'
     && typeof WebAssembly !== 'undefined';
   if (!canRun) {
-    setStatus('This browser can\u2019t run Cardnull in the Browser yet \u2014 the emulator needs a browser with shared-memory support, and this one doesn\u2019t offer it. Try Chrome or Edge on a computer. If you\u2019re already using Chrome or Edge, reloading the page once may fix it.');
+    latchFailure(GUARD_TEXT);
     return;
   }
+  clearFailure();
   booted = true;
   startBtn.disabled = true;
   try {
-    setStatus('Fetching Cardinal\u2019s disc\u2026');
+    setStatus('Fetching Cardnull\u2019s disc\u2026');
     const resp = await fetch('./cardnull.iso');
     if (!resp.ok) throw new Error('cardnull.iso fetch failed: ' + resp.status);
     const isoBytes = new Uint8Array(await resp.arrayBuffer());
@@ -192,7 +298,7 @@ async function boot() {
       printErr: (t) => { console.warn('[qemu]', t); },
       onAbort: (what) => {
         console.error('[qemu] abort:', what);
-        setStatus('The emulator stopped unexpectedly. Reloading the page is the way back.');
+        latchFailure('The emulator stopped unexpectedly. Reloading the page is the way back.', what);
       },
       mainScriptUrlOrBlob: new URL('./out.js', location.href).href,
     };
@@ -200,15 +306,17 @@ async function boot() {
     const { default: loadDataFile } = await import('./load.js');
     loadDataFile(Module).catch((e) => {
       console.error('[cardinal] ROM pack load failed:', e);
-      setStatus('The emulator\u2019s ROM pack could not be loaded. A reload may help.');
+      latchFailure('The emulator\u2019s ROM pack could not be loaded. A reload may help.', e && e.message ? e.message : e);
+      startBtn.disabled = false;
+      booted = false;
     });
     const { default: initModule } = await import('./out.js');
-    setStatus('Cardinal is starting\u2026 give it a little while to rise.');
+    setStatus('Cardnull is starting\u2026 give it a little while to rise.');
     mod = await initModule(Module);
     requestAnimationFrame(frameLoop);
   } catch (e) {
     console.error('[cardinal] boot failed:', e);
-    setStatus('Cardinal could not start here \u2014 ' + (e && e.message ? e.message : e));
+    latchFailure('Cardnull could not start here \u2014 ' + (e && e.message ? e.message : e), e && e.message ? e.message : e);
     startBtn.disabled = false;
     booted = false;
   }
@@ -224,8 +332,8 @@ canvas.addEventListener('click', () => {
 document.addEventListener('pointerlockchange', () => {
   if (mod && sawFrame) {
     setStatus(captured()
-      ? 'Keyboard and mouse are Cardinal\u2019s. Press Esc to let go.'
-      : 'Cardinal is running. Click the screen to give it your keyboard and mouse; press Esc to let go.');
+      ? 'Keyboard and mouse are Cardnull\u2019s. Press Esc to let go.'
+      : 'Cardnull is running. Click the screen to give it your keyboard and mouse; press Esc to let go.');
   }
 });
 document.addEventListener('mousemove', (e) => {
