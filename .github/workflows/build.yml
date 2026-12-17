@@ -32,9 +32,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     timeout-minutes: 300
     steps:
       - name: Free up disk space
@@ -104,10 +101,17 @@ jobs:
             --notes "Unverified build output. Publishing happens only after this build is verified to boot Cardinal locally."
 
       - name: Upload the site for GitHub Pages
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: site/
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
