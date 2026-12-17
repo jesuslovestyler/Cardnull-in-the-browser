@@ -26,7 +26,7 @@ d.polygon([(cx+90, cy-14), (cx+155, cy+8), (cx+90, cy+30)], fill=GOLD)
 d.ellipse([cx+26, cy-45, cx+54, cy-17], fill=(20, 20, 20))
 d.rectangle([0, H-14, W, H], fill=GOLD)
 
-d.text((430, 175), "Cardinal", font=f_title, fill=CREAM)
+d.text((430, 175), "Cardnull", font=f_title, fill=CREAM)
 d.text((430, 272), "in the Browser", font=f_title, fill=CREAM)
 d.text((430, 400), "The real Cardnull OS 2, booting", font=f_sub, fill=GOLD)
 d.text((430, 448), "in your browser.", font=f_sub, fill=GOLD)
