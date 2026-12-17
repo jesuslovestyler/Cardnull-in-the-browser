@@ -1,4 +1,4 @@
-# Cardinal in the Browser
+# Cardnull in the Browser
 
 The real **Cardnull OS 2** (Cardinal), booted in a web page by a
 WebAssembly build of the QEMU emulator (ktock/qemu-wasm @
