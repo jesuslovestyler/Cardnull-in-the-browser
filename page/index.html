@@ -135,6 +135,23 @@ function frameLoop() {
 
 async function boot() {
   if (booted) return;
+  /* Browser guard: the emulator is built on shared memory — it can
+   * only run where the page is cross-origin isolated and
+   * SharedArrayBuffer exists. On a browser without them (iPhone
+   * Safari today) starting QEMU anyway kills the tab outright, so
+   * check first, here at Start-press time: by now the
+   * coi-serviceworker's first-visit reload has settled and a
+   * capable browser shows its true colours. If the check fails,
+   * nothing is fetched and nothing starts — the visitor gets a
+   * kind word in the status line instead of a crashed page, and
+   * Start stays live so a reload can be tried again. */
+  const canRun = window.crossOriginIsolated === true
+    && typeof SharedArrayBuffer !== 'undefined'
+    && typeof WebAssembly !== 'undefined';
+  if (!canRun) {
+    setStatus('This browser can\u2019t run Cardnull in the Browser yet \u2014 the emulator needs a browser with shared-memory support, and this one doesn\u2019t offer it. Try Chrome or Edge on a computer. If you\u2019re already using Chrome or Edge, reloading the page once may fix it.');
+    return;
+  }
   booted = true;
   startBtn.disabled = true;
   try {
