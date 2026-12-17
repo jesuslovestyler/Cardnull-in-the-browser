@@ -45,6 +45,20 @@
   <p id="status">Press Start, then give Cardinal a little while to rise — an
   emulated computer wakes more slowly than a real one.</p>
   <p><button id="start" type="button">Start Cardinal</button></p>
+  <p class="fine" id="app-tip" hidden>Opening this page inside an app can
+  run out of room — if Cardinal struggles to start here, open the page in
+  Safari instead, where it has more headroom.</p>
+  <script>
+    /* Suggestion-grade only: an embedded app webview on iPhone/iPad
+     * sends a user agent with no Safari token, and its memory
+     * allowance is smaller than Safari's own. Show the tip there —
+     * never as a gate; Start works the same either way, and the tip
+     * stays hidden on desktops and in real Safari. */
+    if (/(iPhone|iPad|iPod)/.test(navigator.userAgent)
+        && !/Safari\//.test(navigator.userAgent)) {
+      document.getElementById('app-tip').hidden = false;
+    }
+  </script>
 
   <p class="fine">Cardinal and Cardnull OS 2 are public domain — a gift, free
   forever. The emulator that carries it here is QEMU, compiled to WebAssembly
@@ -163,8 +177,8 @@ async function boot() {
     setStatus('Loading the emulator\u2026');
     const Module = {
       arguments: [
-        '-m', '512M',
-        '-accel', 'tcg,tb-size=500',
+        '-m', '256M',
+        '-accel', 'tcg,tb-size=128',
         '-L', '/pack',
         '-drive', 'file=/cardnull.iso,if=ide,index=2,media=cdrom,readonly=on',
         '-boot', 'order=d',
