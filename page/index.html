@@ -56,8 +56,179 @@
 </main>
 
 <script src="./coi-serviceworker.js"></script>
-<!-- Emulator glue (Module config, disc staging, frame-grab loop, PS/2 input)
-     is wired here once the own-build's file layout is pinned. -->
+<script type="module">
+'use strict';
+/*
+ * Cardinal in the Browser — emulator glue.
+ *
+ * Layout (pinned by build-5): this page sits beside load.js (the
+ * file_packager loader; the QEMU ROM set lands in MEMFS at /pack/),
+ * out.js (the MODULARIZE factory for qemu-system-x86_64), the .wasm
+ * and the .data pack. Cardinal's own disc image, cardnull.iso, is
+ * fetched from beside the page and staged into MEMFS before the
+ * module starts; the guest is wired as an IDE CD-ROM, exactly as
+ * verified locally. Frames and input travel through the cardnull_*
+ * exports added by patches/0002 (see patches/PATCHES.md): the page
+ * requests a frame, the emulator's poll timer copies the console
+ * surface into a C-owned RGBA buffer, and the page paints it.
+ */
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const setStatus = (t) => { statusEl.textContent = t; };
+
+let mod = null;        // the instantiated emulator module
+let booted = false;    // Start pressed; boot sequence underway
+let sawFrame = false;  // first guest frame painted
+
+/* KeyboardEvent.code -> QKeyCode (qapi/ui.json enum order, QEMU 10.2). */
+const QCODE = {
+  Escape: 8, Minus: 19, Equal: 20, Backspace: 21, Tab: 22,
+  BracketLeft: 33, BracketRight: 34, Enter: 35, ControlLeft: 5,
+  Semicolon: 45, Quote: 46, Backquote: 47, ShiftLeft: 1, Backslash: 48,
+  Comma: 56, Period: 57, Slash: 58, ShiftRight: 2, NumpadMultiply: 75,
+  AltLeft: 3, Space: 60, AltRight: 4, ControlRight: 6, CapsLock: 61,
+  NumLock: 72, ScrollLock: 73,
+  Numpad7: 88, Numpad8: 89, Numpad9: 90, NumpadSubtract: 76,
+  Numpad4: 85, Numpad5: 86, Numpad6: 87, NumpadAdd: 77,
+  Numpad1: 82, Numpad2: 83, Numpad3: 84, Numpad0: 81,
+  NumpadDecimal: 79, NumpadEnter: 78, NumpadDivide: 74,
+  PrintScreen: 94, Pause: 120, Home: 95, ArrowUp: 100, PageUp: 96,
+  ArrowLeft: 99, ArrowRight: 102, End: 98, ArrowDown: 101,
+  PageDown: 97, Insert: 103, Delete: 104,
+  MetaLeft: 117, MetaRight: 118, ContextMenu: 7,
+  F11: 92, F12: 93, IntlBackslash: 91,
+};
+'1234567890'.split('').forEach((d, i) => { QCODE['Digit' + d] = 9 + i; });
+'QWERTYUIOP'.split('').forEach((c, i) => { QCODE['Key' + c] = 23 + i; });
+'ASDFGHJKL'.split('').forEach((c, i) => { QCODE['Key' + c] = 36 + i; });
+'ZXCVBNM'.split('').forEach((c, i) => { QCODE['Key' + c] = 49 + i; });
+for (let i = 1; i <= 10; i++) { QCODE['F' + i] = 61 + i; }
+
+function frameLoop() {
+  try {
+    if (mod && typeof mod._cardnull_frame_request === 'function') {
+      if (mod._cardnull_frame_ready()) {
+        const w = mod._cardnull_frame_width();
+        const h = mod._cardnull_frame_height();
+        if (w > 0 && h > 0) {
+          const ptr = mod._cardnull_frame_buffer_ptr();
+          const px = new Uint8ClampedArray(mod.HEAPU8.subarray(ptr, ptr + w * h * 4));
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w; canvas.height = h;
+          }
+          ctx.putImageData(new ImageData(px, w, h), 0, 0);
+          if (!sawFrame) {
+            sawFrame = true;
+            setStatus('Cardinal is running. Click the screen to give it your keyboard and mouse; press Esc to let go.');
+          }
+        }
+      }
+      mod._cardnull_frame_request();
+    }
+  } catch (e) {
+    console.warn('[cardinal] frame loop:', e);
+  }
+  requestAnimationFrame(frameLoop);
+}
+
+async function boot() {
+  if (booted) return;
+  booted = true;
+  startBtn.disabled = true;
+  try {
+    setStatus('Fetching Cardinal\u2019s disc\u2026');
+    const resp = await fetch('./cardnull.iso');
+    if (!resp.ok) throw new Error('cardnull.iso fetch failed: ' + resp.status);
+    const isoBytes = new Uint8Array(await resp.arrayBuffer());
+
+    setStatus('Loading the emulator\u2026');
+    const Module = {
+      arguments: [
+        '-m', '512M',
+        '-accel', 'tcg,tb-size=500',
+        '-L', '/pack',
+        '-drive', 'file=/cardnull.iso,if=ide,index=2,media=cdrom,readonly=on',
+        '-boot', 'order=d',
+        '-display', 'none',
+        '-serial', 'none',
+        '-monitor', 'none',
+        '-nic', 'none',
+      ],
+      preRun: [(m) => { m.FS.writeFile('/cardnull.iso', isoBytes); }],
+      print: (t) => { console.log('[qemu]', t); },
+      printErr: (t) => { console.warn('[qemu]', t); },
+      onAbort: (what) => {
+        console.error('[qemu] abort:', what);
+        setStatus('The emulator stopped unexpectedly. Reloading the page is the way back.');
+      },
+      mainScriptUrlOrBlob: new URL('./out.js', location.href).href,
+    };
+
+    const { default: loadDataFile } = await import('./load.js');
+    loadDataFile(Module).catch((e) => {
+      console.error('[cardinal] ROM pack load failed:', e);
+      setStatus('The emulator\u2019s ROM pack could not be loaded. A reload may help.');
+    });
+    const { default: initModule } = await import('./out.js');
+    setStatus('Cardinal is starting\u2026 give it a little while to rise.');
+    mod = await initModule(Module);
+    requestAnimationFrame(frameLoop);
+  } catch (e) {
+    console.error('[cardinal] boot failed:', e);
+    setStatus('Cardinal could not start here \u2014 ' + (e && e.message ? e.message : e));
+    startBtn.disabled = false;
+    booted = false;
+  }
+}
+startBtn.addEventListener('click', boot);
+
+/* ---- input: keyboard + PS/2 mouse while clicked into the screen ---- */
+const captured = () => document.pointerLockElement === canvas;
+
+canvas.addEventListener('click', () => {
+  if (mod && !captured()) canvas.requestPointerLock();
+});
+document.addEventListener('pointerlockchange', () => {
+  if (mod && sawFrame) {
+    setStatus(captured()
+      ? 'Keyboard and mouse are Cardinal\u2019s. Press Esc to let go.'
+      : 'Cardinal is running. Click the screen to give it your keyboard and mouse; press Esc to let go.');
+  }
+});
+document.addEventListener('mousemove', (e) => {
+  if (!captured() || !mod || typeof mod._cardnull_mouse_rel !== 'function') return;
+  if (e.movementX || e.movementY) mod._cardnull_mouse_rel(e.movementX, e.movementY);
+});
+document.addEventListener('mousedown', (e) => {
+  if (!captured() || !mod || typeof mod._cardnull_mouse_button !== 'function') return;
+  mod._cardnull_mouse_button(e.button, 1);
+});
+document.addEventListener('mouseup', (e) => {
+  if (!captured() || !mod || typeof mod._cardnull_mouse_button !== 'function') return;
+  mod._cardnull_mouse_button(e.button, 0);
+});
+canvas.addEventListener('wheel', (e) => {
+  if (!captured() || !mod || typeof mod._cardnull_mouse_button !== 'function') return;
+  e.preventDefault();
+  const b = e.deltaY < 0 ? 3 : 4; /* wheel-up / wheel-down */
+  mod._cardnull_mouse_button(b, 1);
+  mod._cardnull_mouse_button(b, 0);
+}, { passive: false });
+canvas.addEventListener('contextmenu', (e) => { e.preventDefault(); });
+
+function sendKey(e, down) {
+  if (!captured() || !mod || typeof mod._cardnull_key !== 'function') return;
+  const q = QCODE[e.code];
+  if (q === undefined) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  mod._cardnull_key(q, down ? 1 : 0);
+}
+document.addEventListener('keydown', (e) => { sendKey(e, true); });
+document.addEventListener('keyup', (e) => { sendKey(e, false); });
+</script>
 <script data-goatcounter="https://jesuslovestyler.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
 </body>
 </html>
