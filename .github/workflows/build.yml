@@ -4,8 +4,10 @@ name: Build Cardinal in the Browser (emulator)
 # ktock/qemu-wasm @ wasm64-tcg-b (QEMU 10.2.50), assemble the site
 # (page + emulator + ROM pack), upload it as an artifact, and attach
 # it to a build-N release so it can be downloaded and verified.
-# Publishing (GitHub Pages) is a separate step that happens only
-# after a build is verified to boot Cardinal locally.
+# As of Dec 17, 2026 (Tyler's word, after build 9 passed the
+# verification gate), the same run also deploys the assembled
+# site to GitHub Pages, with the Stone 107 disc image staged
+# in as cardnull.iso.
 
 on:
   workflow_dispatch:
@@ -15,14 +17,24 @@ on:
       - 'page/**'
       - 'scripts/**'
       - 'patches/**'
+      - 'assets/**'
       - '.github/workflows/build.yml'
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     timeout-minutes: 300
     steps:
       - name: Free up disk space
@@ -66,6 +78,7 @@ jobs:
           mkdir -p site
           cp -r site-src/page/. site/
           cp out/out.js out/qemu-system-x86_64.wasm out/qemu-system-x86_64.data out/load.js site/
+          cp site-src/assets/cardnull.iso site/cardnull.iso
           mkdir -p /tmp/og && cp site-src/page/make-og-image.py /tmp/og/
           python3 -m pip install --quiet pillow
           python3 /tmp/og/make-og-image.py
@@ -89,3 +102,12 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "Emulator build ${{ github.run_number }}" \
             --notes "Unverified build output. Publishing happens only after this build is verified to boot Cardinal locally."
+
+      - name: Upload the site for GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
